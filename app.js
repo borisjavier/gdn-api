@@ -20,7 +20,8 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 app.use(errorHandler);
 
 const WOC_API_KEY = process.env.WOC_API_KEY;
-const TAAL_API_KEY = process.env.TAAL_API_KEY;
+// URL BASE DEL PROVEEDOR ARC PRIMARIO (GORILLAPOOL). NO REQUIERE API KEY.
+const ARC_BASE_URL = process.env.ARC_BASE_URL || 'https://arc.gorillapool.io';
 
 if (!admin.apps.length) {
     admin.initializeApp({
@@ -433,265 +434,102 @@ app.post('/update-balance', async (req, res) => {
     }
 });
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+// =====================================================================
+// BROADCAST DE TRANSACCIONES — OPCIÓN D (CADENA HÍBRIDA)
+// 1) GORILLAPOOL ARC (PRIMARIO)  2) WHATSONCHAIN (FALLBACK)
+// =====================================================================
 
-/* Using taal 
-app.post('/broadcast', async (req, res) => {
+// === FUNCIÓN 1: BROADCAST VÍA GORILLAPOOL ARC ===
+// ENVÍA { rawTx } A ARC CON LOS HEADERS ESTÁNDAR (SIN AUTHORIZATION).
+async function broadcastViaArc(txHex) {
+  // HEADERS REQUERIDOS POR ARC: CONTENT-TYPE, ESPERA EN MEMPOOL Y VALIDACIÓN DE FEE.
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-WaitForStatus': '3',      // ESPERAR HASTA QUE LA TX ESTÉ EN MEMPOOL (SEEN_IN_MEMPOOL)
+    'X-SkipFeeCheck': 'false',   // ARC VALIDA EL FEE ANTES DE ACEPTAR
+  };
+
   try {
-    // 1. Estandarizar la entrada
-    // WoC suele enviar { "txhex": "..." }
-    // ARC espera { "rawTx": "..." }
-    const txHex = req.body.txhex || req.body.rawTx || req.body.hex;
-    const network = req.body.network || 'main';
-
-    if (!txHex || typeof txHex !== 'string') {
-      throw new Error('Falta el hex de la transacción (txhex)');
-    }
-
-    console.log(`[Puente] Recibiendo TX para broadcast via ARC...`);
-
-    // 2. Llamada a TAAL ARC (Teranode)
-    // Usamos axios, que ya lo tienes importado
     const arcResponse = await axios.post(
-      'https://arc.taal.com/v1/tx',
-      { rawTx: txHex }, // Payload formateado para ARC
-      {
-        headers: {
-          'Authorization': `Bearer ${TAAL_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        timeout: 15000 // 15s timeout
-      }
+      `${ARC_BASE_URL}/v1/tx`,
+      { rawTx: txHex },            // ARC ESPERA EL CAMPO rawTx
+      { headers, timeout: 15000 }
     );
 
-    // 3. Procesar la respuesta de ARC
-    // ARC devuelve 200 OK con un JSON detallado si todo va bien.
-    const arcData = arcResponse.data;
-
-    if (arcResponse.status === 200 && arcData.txid) {
-      console.log(`✅ [Puente] Éxito ARC. TXID: ${arcData.txid}`);
-      const txid = arcData.txid      
-      let indexed = false;
-      const maxRetries = 10;
-      await sleep(500);
-        for (let i = 0; i < maxRetries; i++) {
-
-        try {
-            const wocUrl = `https://api.whatsonchain.com/v1/bsv/${network}/tx/hash/${txid}`;
-            console.log(`🔍 [Intento ${i + 1}] Consultando WoC: ${wocUrl}`);
-            const wocCheck = await axios.get(
-                wocUrl,
-                { headers: { 'woc-api-key': WOC_API_KEY } }
-            );
-
-            if (wocCheck.status === 200 && wocCheck.data && wocCheck.data.txid) {
-                indexed = true;
-                console.log(`✅ [WoC] TX indexada en intento ${i + 1}`);
-                break;
-            }
-          } catch (err) {
-                console.log(`... [Intento ${i + 1}] WoC aún no ve la TX, reintentando en 1s...`);
-          }
-        await sleep(1000); // Esperar 1 segundo antes del siguiente intento
-
-        }
-
-      if (!indexed) {
-        console.warn(`⚠️ [Timeout] WoC no indexó a tiempo, pero la TX fue enviada.`);
-      }
-
-      return res.status(200).send(arcData.txid);
-    } else {
-      // Caso raro donde status es 200 pero no hay txid
-      throw new Error('ARC respondió OK pero sin TXID: ' + JSON.stringify(arcData));
+    // ÉXITO SOLO SI HAY STATUS 200 Y UN TXID VÁLIDO EN LA RESPUESTA.
+    if (arcResponse.status === 200 && arcResponse.data && arcResponse.data.txid) {
+      return { ok: true, txid: arcResponse.data.txid, provider: 'GORILLAPOOL-ARC' };
     }
 
-  } catch (error) {
-    console.error('❌ [Puente] Error en Broadcast:', error.message);
-
-    // 4. Manejo de Errores detallado (Traducción de errores de ARC)
-    let errorMsg = 'Error interno en broadcast';
-    let statusCode = 500;
-
-    if (error.response) {
-      // El servidor de ARC respondió con un error (4xx, 5xx)
-      statusCode = error.response.status;
-      const arcError = error.response.data;
-      
-      // ARC suele devolver detalles en 'extraInfo' o 'title'
-      errorMsg = arcError.extraInfo || arcError.title || arcError.detail || JSON.stringify(arcError);
-      
-      console.error(`[Puente] Detalle ARC: ${errorMsg}`);
-    } else {
-      // Error de red o configuración
-      errorMsg = error.message;
-    }
-
-    // Devolvemos el error en un formato que tu frontend pueda leer
-    return res.status(statusCode).json({ 
-      error: errorMsg,
-      provider: 'TAAL-ARC-BRIDGE'
-    });
+    // 200 PERO SIN TXID: SE TRATA COMO FALLO PARA DISPARAR EL FALLBACK.
+    throw new Error('ARC respondió 200 sin TXID: ' + JSON.stringify(arcResponse.data));
+  } catch (err) {
+    // NO RELANZAR: SE DEVUELVE EL ERROR PARA QUE EL HANDLER INTENTE EL FALLBACK.
+    console.warn(`[Fallback] GorillaPool ARC falló (${err.response ? err.response.status : 'red'}):`,
+      err.response ? JSON.stringify(err.response.data) : err.message);
+    return { ok: false, error: err };
   }
-});*/
+}
 
-/* Using WoC
+// === FUNCIÓN 2: FALLBACK VÍA WHATSONCHAIN ===
+// ENVÍA { txhex } A WOC Y DEVUELVE EL TXID COMO STRING PLANO.
+async function broadcastViaWoc(txHex, network) {
+  const wocUrl = `https://api.whatsonchain.com/v1/bsv/${network}/tx/raw`;
+
+  const wocResponse = await axios.post(
+    wocUrl,
+    { txhex: txHex },              // WOC ESPERA EL CAMPO txhex
+    {
+      headers: {
+        'woc-api-key': WOC_API_KEY,
+        'Content-Type': 'application/json'
+      },
+      timeout: 15000
+    }
+  );
+
+  if (wocResponse.status === 200 && wocResponse.data) {
+    return { ok: true, txid: wocResponse.data, provider: 'WOC' };
+  }
+
+  throw new Error('WoC respondió sin TXID válido: ' + JSON.stringify(wocResponse.data));
+}
+
+// === ENDPOINT /broadcast (OPCIÓN D) ===
+// INTENTA PRIMERO GORILLAPOOL ARC; SI FALLA, HACE FALLBACK AUTOMÁTICO A WHATSONCHAIN.
 app.post('/broadcast', async (req, res) => {
   try {
-    // 1. Estandarizar la entrada
-    const txHex = req.body.txhex || req.body.rawTx || req.body.hex;
+    // 1. NORMALIZAR LA ENTRADA (ACEPTA txhex, rawTx o hex).
+    const txHex   = req.body.txhex || req.body.rawTx || req.body.hex;
     const network = req.body.network || 'main'; // 'main' o 'test'
 
+    // 2. VALIDAR QUE EL HEX EXISTA Y SEA STRING.
     if (!txHex || typeof txHex !== 'string') {
-      throw new Error('Falta el hex de la transacción (txhex)');
+      return res.status(400).json({ error: 'Falta el hex de la transacción (txhex/rawTx)' });
     }
 
-    console.log(`[Puente] Recibiendo TX para broadcast via WhatsOnChain (${network})...`);
+    // 3. LOG SEGURO: SOLO LONGITUD Y RED, SIN IMPRIMIR EL HEX COMPLETO.
+    console.log(`[Puente ARC] Recibiendo TX de longitud ${txHex.length} (network: ${network})...`);
 
-    // 2. Llamada directa a WhatsOnChain
-    const wocUrl = `https://api.whatsonchain.com/v1/bsv/${network}/tx/raw`;
-    
-    const wocResponse = await axios.post(
-      wocUrl,
-      { txhex: txHex }, // Payload formateado para WoC
-      {
-        headers: {
-          'woc-api-key': WOC_API_KEY, // Opcional, pero recomendado si tienes rate limits
-          'Content-Type': 'application/json'
-        },
-        timeout: 15000 // 15s timeout
-      }
-    );
-
-    // 3. Procesar la respuesta
-    // WoC devuelve el TXID directamente como texto/string en `wocResponse.data` cuando es exitoso
-    const txid = wocResponse.data;
-
-    if (wocResponse.status === 200 && txid) {
-      console.log(`✅ [Puente] Éxito WoC. TXID: ${txid}`);
-      
-      // Ya no necesitamos hacer polling/reintentos. 
-      // Si el POST a WoC fue exitoso, ellos ya la tienen.
-      return res.status(200).send(txid);
-    } else {
-      throw new Error('WoC respondió OK pero respuesta es anómala: ' + JSON.stringify(wocResponse.data));
+    // 4. PROVEEDOR PRIMARIO: GORILLAPOOL ARC.
+    const arcResult = await broadcastViaArc(txHex);
+    if (arcResult.ok) {
+      console.log(`✅ [Puente ARC] Éxito (${arcResult.provider}). TXID: ${arcResult.txid}`);
+      return res.status(200).send(arcResult.txid); // STRING PLANO (CONTRATO DE RUN SDK / sCRYPT)
     }
+
+    // 5. FALLBACK: WHATSONCHAIN (SOLO SI ARC FALLÓ DEFINITIVAMENTE).
+    console.warn('[Fallback] ARC no disponible, intentando WhatsOnChain...');
+    const wocResult = await broadcastViaWoc(txHex, network);
+    console.log(`✅ [Fallback] Éxito WoC. TXID: ${wocResult.txid}`);
+    return res.status(200).send(wocResult.txid); // STRING PLANO
 
   } catch (error) {
+    // 6. AMBOS PROVEEDORES FALLARON: DEVOLVER CÓDIGO Y DETALLE DEL ERROR.
+    const statusCode = error.response ? error.response.status : 500;
+    const detail = error.response ? error.response.data : { error: error.message };
     console.error('❌ [Puente] Error en Broadcast:', error.message);
-
-    // 4. Manejo de Errores adaptado a WoC
-    let errorMsg = 'Error interno en broadcast';
-    let statusCode = 500;
-
-    if (error.response) {
-      // El servidor de WoC rechazó la TX (ej. doble gasto, fee insuficiente, mal formada)
-      statusCode = error.response.status;
-      const wocError = error.response.data;
-      
-      // WoC suele devolver los errores como texto plano o dentro de un objeto JSON
-      errorMsg = typeof wocError === 'string' 
-        ? wocError 
-        : (wocError.error || JSON.stringify(wocError));
-      
-      console.error(`[Puente] Detalle WoC: ${errorMsg}`);
-    } else {
-      // Error de red (timeout, DNS, etc.)
-      errorMsg = error.message;
-    }
-
-    // Devolvemos el error en un formato predecible para tu frontend
-    return res.status(statusCode).json({ 
-      error: errorMsg,
-      provider: 'WOC-BRIDGE'
-    });
-  }
-});*/
-
-/** Using ARC */
-
-app.post('/broadcast', async (req, res) => {
-  try {
-    // 1. Estandarizar la entrada
-    const txHex = req.body.txhex || req.body.rawTx || req.body.hex;
-    const network = req.body.network || 'main'; // ARC suele usar mainnet
-
-    if (!txHex || typeof txHex !== 'string') {
-      throw new Error('Falta el hex de la transacción (txhex/rawTx)');
-    }
-
-    // --- 3P2 DEBUG: COPIA ESTE HEX DE LOS LOGS ---
-    console.log(`[3P2-DEBUG] HEX A ENVIAR: ${txHex}`);
-    console.log(`[3P2-DEBUG] Longitud: ${txHex.length} | API Key inicia con: ${TAAL_API_KEY?.substring(0, 5)}...`);
-    // --------------------------------------------
-
-    // 2. Log Incial: Saber si viene extendido (EF) o corto (Raw normal)
-    console.log(`[Puente ARC] Recibiendo TX de longitud ${txHex.length}...`);
-
-    // 3. Llamada a TAAL ARC (Teranode)
-    // endpoint de mainnet de Taal
-    const arcUrl = 'https://arc.taal.com/v1/tx'; 
-
-    const arcResponse = await axios.post(
-      arcUrl,
-      { rawTx: txHex }, // El payload para ARC. Acepta tanto HEX corto como EF (BIP-239)
-      {
-        headers: {
-          'Authorization': `Bearer ${TAAL_API_KEY}`, // Tu llave de console.taal.com
-          'Content-Type': 'application/json',
-          'X-WaitForStatus': '3', // ARC esperará hasta que la transacción sea 'SEEN_IN_MEMPOOL' (3) o superior
-          'X-SkipFeeCheck': 'false' // Asegura que ARC valide el fee y no rebote luego
-        },
-        timeout: 15000 // 15s timeout
-      }
-    );
-
-    // 4. Procesar la respuesta
-    const arcData = arcResponse.data;
-
-    // ARC devuelve status 200 con un objeto que contiene txid y txStatus
-    if (arcResponse.status === 200 && arcData.txid) {
-      console.log(`✅ [Puente ARC] Éxito. TXID: ${arcData.txid} | Estado: ${arcData.txStatus}`);
-      
-      // Enviamos el TXID directamente de vuelta al cliente
-      return res.status(200).send(arcData.txid);
-    } else {
-      throw new Error('ARC respondió OK pero sin TXID: ' + JSON.stringify(arcData));
-    }
-
-  } catch (error) {
-    if (error.response) {
-      // ESTO ES LO QUE NECESITAMOS VER
-      console.error('DETALLE DE ERROR ARC:', JSON.stringify(error.response.data));
-      return res.status(error.response.status).json(error.response.data);
-    }
-    
-    console.error('❌ [Puente ARC] Error en Broadcast:', error.message);
-
-    // 5. Manejo de Errores detallado (Traducción de errores de ARC)
-    let errorMsg = 'Error interno en broadcast';
-    let statusCode = 500;
-
-    if (error.response) {
-      // El servidor de ARC respondió con un error (4xx, 5xx)
-      statusCode = error.response.status;
-      const arcError = error.response.data;
-      
-      // ARC suele devolver detalles en 'extraInfo' o 'title' o 'detail'
-      // Esto es crucial para entender el error de "parent-tx-below-min-relay-fee" (Ancestros)
-      errorMsg = arcError.extraInfo || arcError.title || arcError.detail || JSON.stringify(arcError);
-      
-      console.error(`[Puente ARC] Detalle ARC: ${errorMsg}`);
-    } else {
-      // Error de red, timeout, DNS, etc.
-      errorMsg = error.message;
-    }
-
-    // Devolvemos el error en un formato que tu frontend pueda leer
-    return res.status(statusCode).json({ 
-      error: errorMsg,
-      provider: 'TAAL-ARC-BRIDGE'
-    });
+    return res.status(statusCode).json({ error: detail, provider: 'BROADCAST-BRIDGE' });
   }
 });
 
